@@ -1,104 +1,77 @@
-import { ChatModel } from '../models/chatModel';
+import Anthropic from '@anthropic-ai/sdk';
 
-/**
- * ChatController
- * ─────────────────────────────────────────────────────────────────────────────
- * Manages the flow of AI requests. 
- * Orchestrates models and handles parsing of structured data.
- */
-export class ChatController {
-    // Futuristic models available for this API project
-    static MODELS = [
-        'gemini-1.5-flash',        // Most reliable stable
-        'gemini-flash-latest',     // Auto-updating latest flash
-        'gemini-2.0-flash',        // High performance flash
-        'gemini-1.5-pro',          // Pro stable
-        'gemini-2.0-flash-lite-preview-02-05', // Latest lite
-        'gemini-pro-latest'        // Pro alias
-    ];
+const anthropic = new Anthropic({
+    apiKey: process.env.ANTHROPIC_API_KEY, 
+});
 
+export const ChatController = {
+    async executeAIRequest(message, systemPrompt, fileData) {
 
+        const messages = [
+            { role: "user", content: message }
+        ];
 
-
-
-
-    /**
-     * Centralized execution logic with fallback capability
-     */
-    static async executeAIRequest(userMessage, systemPrompt, fileData = null) {
-        const apiKey = process.env.GEMINI_API_KEY;
-        const chatModel = new ChatModel(apiKey);
-        let lastError = null;
-
-        for (const modelId of ChatController.MODELS) {
-            console.log(`[MediAI] Attempting ${modelId}...`);
-            const result = await chatModel.generate(modelId, systemPrompt, userMessage, fileData);
-
-            if (result.success) {
-                try {
-                    return ChatController.extractJSON(result.text);
-                } catch (jsonError) {
-                    console.warn(`[MediAI] ${modelId} returned invalid JSON. Trying next model...`);
-                    lastError = { success: false, error: jsonError.message, isQuotaError: false };
-                    continue;
-                }
-            }
-
-
-            lastError = result;
-            
-            if (result.isQuotaError) {
-                console.warn(`[MediAI] Quota hit on ${modelId}. Trying next available model...`);
-            } else if (result.error && result.error.includes('404')) {
-                // Silently skip 404s in production but log for dev
-                console.log(`[MediAI] ${modelId} not available (404).`);
-            } else {
-                console.warn(`[MediAI] ${modelId} failed: ${result.error}. Trying next...`);
-            }
-        }
-
-
-        // If all models failed
-        if (lastError && lastError.isQuotaError) {
-            throw new Error('QUOTA_EXCEEDED');
-        }
-
-
-        // Handle errors gracefully for the frontend
-        if (lastError && lastError.isQuotaError) {
-            throw new Error('QUOTA_EXCEEDED');
-        }
-        
-        throw new Error(lastError?.error || 'AI_SERVICE_ERROR');
-    }
-
-    /**
-     * Helper for doctor assistance requests
-     */
-    static async handleDoctorAssist(userMessage, systemPrompt) {
-        return await ChatController.executeAIRequest(userMessage, systemPrompt);
-    }
-
-
-    /**
-     * Extracts and validates JSON from AI text response.
-     */
-    static extractJSON(text) {
         try {
-            // Remove markdown formatting if present
-            const cleanText = text.replace(/```json|```/g, '').trim();
-            const jsonStart = cleanText.indexOf('{');
-            const jsonEnd = cleanText.lastIndexOf('}');
-            
-            if (jsonStart === -1 || jsonEnd === -1) {
-                throw new Error('No JSON structure found');
+            const response = await anthropic.messages.create({
+                model: 'claude-3-haiku-20240307',
+                max_tokens: 1024,
+                temperature: 0.3,
+                system: systemPrompt,
+                messages: messages,
+
+                // THE MAGIC FIX: We define a "tool" that matches your exact JSON structure
+                tools: [
+                    {
+                        name: "record_triage_assessment",
+                        description: "Generates a structured clinical triage assessment in JSON format.",
+                        input_schema: {
+                            type: "object",
+                            properties: {
+                                assessment: {
+                                    type: "string",
+                                    description: "A professional, concise summary of the findings to be shown in the chat bubble. Keep it reassuring but clinical."
+                                },
+                                urgency: {
+                                    type: "string",
+                                    enum: ["LOW", "GREEN", "YELLOW", "RED", "CRITICAL"],
+                                    description: "The priority level of the triage."
+                                },
+                                likely_cause: {
+                                    type: "string",
+                                    description: "The most probable medical condition or diagnostic hypothesis."
+                                },
+                                specialist_needed: {
+                                    type: "string",
+                                    description: "The recommended medical specialist."
+                                },
+                                home_care: {
+                                    type: "array",
+                                    items: { type: "string" },
+                                    description: "Step-by-step patient care instructions."
+                                }
+                            },
+                            required: ["assessment", "urgency", "likely_cause", "specialist_needed", "home_care"]
+                        }
+                    }
+                ],
+                // FORCE Claude to use this tool instead of talking
+                tool_choice: { type: "tool", name: "record_triage_assessment" }
+            });
+
+            // Claude will return a 'tool_use' block containing the perfectly formatted JSON
+            const toolUseBlock = response.content.find(block => block.type === 'tool_use');
+
+            if (!toolUseBlock || !toolUseBlock.input) {
+                throw new Error("Claude failed to generate the JSON assessment.");
             }
 
-            const jsonStr = cleanText.substring(jsonStart, jsonEnd + 1);
-            return JSON.parse(jsonStr);
-        } catch (e) {
-            console.error('[ChatController] Parsing Error:', e.message, 'Raw Text:', text);
-            throw new Error('AI returned an invalid data format.');
+            // toolUseBlock.input is ALREADY a parsed JSON object! 
+            // No Regex, no JSON.parse(), no string cleaning needed.
+            return toolUseBlock.input;
+
+        } catch (error) {
+            console.error("Anthropic API execution failed:", error);
+            throw error;
         }
     }
-}
+};
